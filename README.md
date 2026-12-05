@@ -1,4 +1,4 @@
-# Facade: AI exterior renovation planner and cost estimator
+# FacadelQ: AI exterior renovation planner and cost estimator
 
 A pre-construction planning assistant for homeowners. Upload a photo of your
 house and the system finds the walls, windows, railings and other surfaces.
