@@ -437,14 +437,13 @@ async function runSmart(points) {
     if (seq !== smartSeq) return; // a newer click superseded this one
     const cands = res.candidates || [];
     if (!cands.length) { box.innerHTML = '<h3>✦ Smart select</h3><p class="small muted">No clear outline there - try clicking nearer the middle of the surface.</p>'; return; }
-    // Default to the smallest outline SAM is confident in: people click a
-    // specific element (a pane, a door); "+ Larger" grows it to the wall or
-    // whole house. Defaulting to the top score often picked the whole house.
-    let pick = cands.findIndex((c) => c.score >= 0.85);
-    if (pick < 0) {
-      pick = 0;
-      cands.forEach((c, i) => { if (c.score > cands[pick].score) pick = i; });
-    }
+    // Default to the smallest outline SAM is nearly as confident in as its
+    // best one: people click a specific element (a pane, a cladding band);
+    // "+ Larger" grows it to the wall or whole house. Taking the top score
+    // outright often picked the whole house (e.g. 0.90 vs 0.85 for the band).
+    const best = Math.max(...cands.map((c) => c.score));
+    let pick = cands.findIndex((c) => c.score >= Math.max(0.8, best - 0.06));
+    if (pick < 0) pick = cands.findIndex((c) => c.score === best);
     S.smart = { cands, idx: pick };
     renderSmartCard();
   } catch (err) {
@@ -484,10 +483,11 @@ function acceptSmart() {
   if (!S.smart) return;
   const type = $('smType')?.value || editor.newType;
   const frac = S.smart.cands[S.smart.idx].area_frac;
-  // An opening is cut out of the wall: a huge one would erase the wall.
-  if (rtype(type).opening && frac > 0.08
-      && !confirm(`This outline covers ${(frac * 100).toFixed(0)}% of the photo - that's more like a wall than a ${rtype(type).label.toLowerCase()}. `
-        + 'Windows and doors are cut out of the wall. Add it anyway?')) return;
+  // Openings and other surfaces are cut out of the main wall: a huge one
+  // would erase the wall.
+  if (type !== 'wall' && (rtype(type).opening ? frac > 0.08 : frac > 0.15)
+      && !confirm(`This outline covers ${(frac * 100).toFixed(0)}% of the photo - more like the whole wall than a ${rtype(type).label.toLowerCase()}. `
+        + `It would be cut out of the main wall. Try "− Smaller". Add it anyway?`)) return;
   editor.acceptSmart(type);
   S.smart = null;
   $('smartCard').hidden = true;
