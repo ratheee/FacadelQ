@@ -1,0 +1,12 @@
+# Optional: AI structure detection with a SegFormer semantic-segmentation model
+# (ADE20K, 150 classes incl. wall, building, windowpane, door, railing, column).
+# Without these the app falls back to the classical-CV detector.
+#
+# CPU-only PyTorch (much smaller download):
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements-ai.txt
+#
+# The model (~110 MB) downloads from Hugging Face on first detection.
+# Override with SEG_MODEL=<hf model id>; force the fallback with DETECTOR=heuristic.
+torch>=2.2
+transformers>=4.40

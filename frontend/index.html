@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Facade - Exterior Renovation Planner</title>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M4 15 16 5l12 10v13H4z' fill='%231f5f8b'/%3E%3Crect x='13' y='19' width='6' height='9' fill='%23fff'/%3E%3C/svg%3E">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#" id="homeLink">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 15 16 5l12 10v13H4z"/><rect x="13" y="19" width="6" height="9" class="door"/></svg>
+      <span>Facade</span>
+    </a>
+    <div class="project-title" id="projectTitle" hidden>
+      <input id="projectName" aria-label="Project name" maxlength="80">
+      <span class="save-state" id="saveState"></span>
+    </div>
+    <nav class="steps" id="steps" hidden>
+      <button data-step="photos"><span>1</span>Photos</button>
+      <button data-step="structure"><span>2</span>Structure</button>
+      <button data-step="design"><span>3</span>Design</button>
+      <button data-step="estimate"><span>4</span>Estimate</button>
+    </nav>
+  </header>
+
+  <main id="app">
+    <!-- Home -->
+    <section id="home" class="screen">
+      <div class="hero">
+        <h1>See your renovated house - and what it costs - before you build.</h1>
+        <p>Upload a photo of your home's exterior. Mark walls, pillars and railings, try materials on your own house,
+          and get a quantity and cost estimate you can take to a contractor.</p>
+        <div class="hero-actions">
+          <label class="btn primary big">
+            <input type="file" id="homeUpload" accept="image/*,video/*" multiple hidden>
+            Upload house photos
+          </label>
+          <button class="btn big" id="sampleBtn">Try the sample house</button>
+        </div>
+        <p class="hint">Works best with a daylight photo taken straight in front of the house, full height in frame.
+          JPG, PNG, WEBP or a short walk-around video.</p>
+      </div>
+      <div class="recent" id="recentWrap" hidden>
+        <h2>Your projects</h2>
+        <div class="project-grid" id="recentList"></div>
+      </div>
+    </section>
+
+    <!-- Photos -->
+    <section id="photos" class="screen" hidden>
+      <div class="screen-head">
+        <div>
+          <h2>Photos</h2>
+          <p class="muted">Add one photo per side of the house you want to renovate. Blurry, dark or tiny photos are rejected with tips.</p>
+        </div>
+        <button class="btn primary" data-goto="structure">Next: review structure &rarr;</button>
+      </div>
+      <label class="dropzone" id="dropzone">
+        <input type="file" id="photoUpload" accept="image/*,video/*" multiple hidden>
+        <strong>Drop photos or a video here</strong> or click to browse
+        <span class="muted">Videos are scanned for the sharpest distinct frames.</span>
+      </label>
+      <div id="uploadStatus"></div>
+      <div class="view-grid" id="viewGrid"></div>
+    </section>
+
+    <!-- Structure -->
+    <section id="structure" class="screen workspace" hidden>
+      <div class="stage">
+        <div class="stage-bar">
+          <select id="structView" aria-label="Photo"></select>
+          <div class="toolgroup" role="toolbar" aria-label="Editing tools">
+            <button data-tool="select" class="on" title="Select, move and reshape (V)">Select</button>
+            <button data-tool="polygon" title="Draw a polygon: click points, double-click to finish (P)">Polygon</button>
+            <button data-tool="rect" title="Draw a rectangle by dragging (R)">Rectangle</button>
+            <button data-tool="calibrate" title="Draw a line over something of known length (C)">Set scale</button>
+          </div>
+          <label class="inline">New region
+            <select id="newType"></select>
+          </label>
+          <div class="spacer"></div>
+          <button class="btn small" id="zoomFit" title="Fit image">Fit</button>
+        </div>
+        <div class="canvas-wrap" id="canvasWrap">
+          <canvas id="editor"></canvas>
+          <div class="canvas-hint" id="canvasHint"></div>
+        </div>
+      </div>
+      <aside class="panel">
+        <div class="card" id="scaleCard"></div>
+        <div class="card" id="regionProps" hidden></div>
+        <div class="card grow">
+          <div class="card-head">
+            <h3>Detected regions</h3>
+            <button class="btn small" id="redetectBtn" title="Run automatic detection again (replaces regions)">Re-detect</button>
+          </div>
+          <p class="muted small" id="detectorNote"></p>
+          <ul class="region-list" id="regionList"></ul>
+        </div>
+        <button class="btn primary block" data-goto="design">Next: choose materials &rarr;</button>
+      </aside>
+    </section>
+
+    <!-- Design -->
+    <section id="design" class="screen workspace" hidden>
+      <div class="stage">
+        <div class="stage-bar">
+          <select id="designView" aria-label="Photo"></select>
+          <div class="design-tabs" id="designTabs"></div>
+          <div class="spacer"></div>
+          <button class="btn small" id="compareAllBtn">Compare designs</button>
+        </div>
+        <div class="compare" id="compare">
+          <img id="imgBefore" alt="Original photo">
+          <div class="after" id="afterWrap"><img id="imgAfter" alt="Redesigned house"></div>
+          <input type="range" id="compareSlider" min="0" max="100" value="50" aria-label="Before / after">
+          <span class="tag left">Original</span><span class="tag right">Redesigned</span>
+          <div class="loading" id="renderLoading" hidden>Rendering&hellip;</div>
+        </div>
+        <div class="gallery" id="gallery" hidden></div>
+      </div>
+      <aside class="panel">
+        <div class="card grow">
+          <div class="card-head">
+            <h3>Materials</h3>
+            <span class="muted small" id="designTotal"></span>
+          </div>
+          <div id="assignList"></div>
+        </div>
+        <div class="card" id="materialInfo" hidden></div>
+        <button class="btn primary block" data-goto="estimate">Next: see estimate &rarr;</button>
+      </aside>
+    </section>
+
+    <!-- Estimate -->
+    <section id="estimate" class="screen" hidden>
+      <div class="screen-head">
+        <div>
+          <h2>Estimate <span class="muted" id="estDesignName"></span></h2>
+          <p class="muted">Advisory pre-construction estimate. Edit any rate to match local quotes - totals update instantly.</p>
+        </div>
+        <div class="head-actions">
+          <select id="estDesign" aria-label="Design"></select>
+          <a class="btn primary" id="reportBtn" href="#" download>Download PDF report</a>
+        </div>
+      </div>
+      <div class="kpis" id="kpis"></div>
+      <div class="warnings" id="warnings"></div>
+      <div class="est-grid">
+        <div>
+          <div class="card"><h3>Cost by category</h3><div id="catTable"></div></div>
+          <div class="card"><h3>Quantities by material</h3><div id="itemTables"></div></div>
+          <div class="card"><h3>Surface measurements</h3><div id="surfaceTable"></div></div>
+        </div>
+        <div>
+          <div class="card">
+            <h3>Rates</h3>
+            <div class="settings-row">
+              <label>Contingency % <input type="number" id="contPct" min="0" max="50" step="0.5"></label>
+              <label>GST / tax % <input type="number" id="taxPct" min="0" max="40" step="0.5"></label>
+            </div>
+            <div id="rateTable"></div>
+            <button class="btn small" id="resetRates">Reset to default rates</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
