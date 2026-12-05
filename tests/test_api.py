@@ -72,6 +72,29 @@ def test_video_upload_extracts_sharp_frames(project):
         res = upload(project["id"], ("walk.mp4", f.read(), "video/mp4"))
     assert 1 <= len(res["accepted"]) <= 4
     assert all("frame" in a["name"] for a in res["accepted"])
+    # Frames of one walk-around show the same walls: only the first is counted.
+    counted = [v["include"] for v in res["project"]["views"]]
+    assert counted[0] is True and not any(counted[1:])
+
+
+def test_smart_select_reports_when_ai_is_not_installed(project):
+    upload(project["id"], ("house.jpg", jpeg(sample.make_image()), "image/jpeg"))
+    p = client.get(f"/api/projects/{project['id']}").json()
+    vid = p["views"][0]["id"]
+    r = client.post(f"/api/projects/{project['id']}/views/{vid}/smart-select", json={"points": [[500, 500]]})
+    assert r.status_code == 503 and "AI" in r.json()["detail"]
+    assert client.get("/api/health").json()["smart_select"] is False
+
+
+def test_view_count_flag_excludes_photo_from_estimate():
+    p = client.post("/api/sample").json()
+    before = client.get(f"/api/projects/{p['id']}/estimate").json()["summary"]["grand_total"]
+    p["views"][0]["include"] = False
+    s = client.put(f"/api/projects/{p['id']}", json=p).json()
+    assert s["views"][0]["include"] is False
+    after = client.get(f"/api/projects/{p['id']}/estimate").json()
+    assert before > 0 and after["summary"]["grand_total"] == 0
+    assert all(r["view_counted"] is False for r in after["regions"])
 
 
 def test_sample_render_estimate_and_report():
@@ -84,6 +107,44 @@ def test_sample_render_estimate_and_report():
         assert e["summary"]["grand_total"] > 0 and e["items"]
     r = client.get(f"/api/projects/{pid}/report.pdf")
     assert r.status_code == 200 and r.content[:4] == b"%PDF"
+
+
+def test_material_guide_endpoint_and_multi_design_report():
+    p = client.post("/api/sample").json()
+    guide = client.get(f"/api/projects/{p['id']}/material-guide").json()
+    assert {g["material_id"] for g in guide} >= {"paint_emulsion", "stone_cladding", "glass_railing"}
+    r = client.get(f"/api/projects/{p['id']}/report.pdf", params={"design": p["designs"][1]["id"]})
+    assert r.status_code == 200 and r.content[:4] == b"%PDF" and len(p["designs"]) == 2
+
+
+def test_units_setting_is_saved_and_validated():
+    p = client.post("/api/sample").json()
+    p["settings"]["units"] = "m"
+    s = client.put(f"/api/projects/{p['id']}", json=p).json()
+    assert s["settings"]["units"] == "m"
+    s["settings"]["units"] = "cubits"
+    s = client.put(f"/api/projects/{p['id']}", json=s).json()
+    assert s["settings"]["units"] == "ft"
+
+
+def test_preset_is_kept_on_save():
+    p = client.post("/api/sample").json()
+    p["designs"][0]["preset"] = "modern"
+    p["designs"][1]["preset"] = "not-a-preset"
+    s = client.put(f"/api/projects/{p['id']}", json=p).json()
+    assert s["designs"][0]["preset"] == "modern" and s["designs"][1]["preset"] is None
+
+
+def test_plane_is_saved_and_validated():
+    p = client.post("/api/sample").json()
+    p["views"][0]["plane"] = {"points": [[100, 100], [1200, 120], [1190, 900], [110, 880]]}
+    s = client.put(f"/api/projects/{p['id']}", json=p).json()
+    assert len(s["views"][0]["plane"]["points"]) == 4
+    assert s["views"][0]["scale_info"]["perspective"]["aspect"] > 0
+    p = s
+    p["views"][0]["plane"] = {"points": [[1, 2], [3, 4]]}  # not a quad -> dropped
+    s = client.put(f"/api/projects/{p['id']}", json=p).json()
+    assert s["views"][0]["plane"] is None
 
 
 def test_render_preserves_unassigned_pixels():

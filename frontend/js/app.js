@@ -1,5 +1,5 @@
-import { api } from './api.js';
-import { RegionEditor } from './editor.js';
+import { api } from './api.js?v=1.3';
+import { RegionEditor } from './editor.js?v=1.3';
 
 // ------------------------------------------------------------------ state
 const S = {
@@ -21,6 +21,12 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const money = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 });
 const fmt = (n, d = 1) => Number(n).toLocaleString('en-IN', { maximumFractionDigits: d });
 const fmtMoney = (n) => money.format(n || 0);
+// Units: everything is computed in feet; metric is a display choice.
+const SQM_PER_SQFT = 0.092903;
+const M_PER_FT = 0.3048;
+const metric = () => S.project?.settings?.units === 'm';
+const fmtArea = (sqft, d = 0) => (metric() ? `${fmt(sqft * SQM_PER_SQFT, 1)} m²` : `${fmt(sqft, d)} sq ft`);
+const fmtLen = (ft) => (metric() ? `${fmt(ft * M_PER_FT, 2)} m` : `${fmt(ft)} ft`);
 const shortMoney = (n) => (n >= 1e7 ? `₹${(n / 1e7).toFixed(2)} Cr` : n >= 1e5 ? `₹${(n / 1e5).toFixed(2)} L` : fmtMoney(n));
 
 function toast(msg, ms = 2600) {
@@ -233,6 +239,9 @@ function renderPhotos() {
         </div>
         ${q.checks.filter((c) => c.status !== 'ok').map((c) => `<div class="small muted">${esc(c.message)}</div>`).join('')}
         <div class="small muted">${v.regions.length} regions · ${v.width}×${v.height}px · ${esc(v.detector)}</div>
+        <label class="small" title="Untick for extra shots of a wall that another photo already covers, so it isn't priced twice">
+          <input type="checkbox" data-count="${v.id}" ${v.include === false ? '' : 'checked'}> Count in estimate
+          ${v.include === false ? '<span class="muted">(preview only - e.g. another frame of the same wall)</span>' : ''}</label>
       </div></div>`;
   }).join('') : '';
 }
@@ -247,13 +256,20 @@ function ensureEditor() {
     onChange: () => { renderRegionList(); markDirty(); },
     onSelect: () => { renderRegionList(); renderRegionProps(); },
     onCalibrate: (p1, p2) => { S.calDraft = { p1, p2 }; renderScaleCard(); $('calLen')?.focus(); },
+    onPlane: () => {
+      setToolButtons('select');
+      renderScaleCard();
+      toast('Perspective corrected - areas are now measured as if the photo were taken straight-on.', 3500);
+    },
+    onSmart: (points) => runSmart(points),
   });
   editor.updateHint();
   return editor;
 }
 
 function fillViewSelect(sel) {
-  sel.innerHTML = S.project.views.map((v) => `<option value="${v.id}">${esc(v.name)}</option>`).join('');
+  sel.innerHTML = S.project.views.map((v) =>
+    `<option value="${v.id}">${esc(v.name)}${v.include === false ? ' (not counted)' : ''}</option>`).join('');
   sel.value = view()?.id || '';
   sel.hidden = S.project.views.length < 2;
 }
@@ -290,10 +306,14 @@ function renderRegionList() {
   $('regionList').innerHTML = regions.length ? regions.map((r) => {
     const a = areas[r.id];
     const t = rtype(r.type);
-    const meas = !a ? '' : t.linear && r.type === 'railing' ? `${fmt(a.length_ft)} ft` : `${fmt(a.area_sqft, 0)} sq ft`;
+    const meas = !a ? '' : t.linear && r.type === 'railing' ? fmtLen(a.length_ft) : fmtArea(a.area_sqft);
+    // Low-confidence automatic detections get a "check" badge so users know
+    // which ones to look at.
+    const check = r.source && !['user', 'smart-select', 'sample'].includes(r.source) && r.confidence != null && r.confidence < 0.7
+      ? ' <span class="pill warn" title="Detected with low confidence - check it">check</span>' : '';
     return `<li data-id="${r.id}" class="${r.id === editor?.selected ? 'sel' : ''} ${r.include === false ? 'excluded' : ''}">
       <span class="dot" style="background:${t.color}"></span>
-      <span>${esc(r.label)}</span><span class="area">${meas}</span></li>`;
+      <span>${esc(r.label)}${check}</span><span class="area">${meas}</span></li>`;
   }).join('') : '<li class="empty">No regions yet. Use Polygon or Rectangle to mark walls, windows and railings.</li>';
 }
 
@@ -321,7 +341,7 @@ function renderRegionProps() {
       <input id="rpLen" type="number" min="0" step="0.5" placeholder="running ft (optional)" value="${r.length_override_ft ?? ''}">` : ''}
       <label class="full"><input type="checkbox" id="rpInclude" ${r.include === false ? '' : 'checked'}> Include in estimate</label>
     </div>
-    ${a ? `<p class="small muted" style="margin:8px 0 0">Measured: ${fmt(a.measured_area_sqft)} sq ft visible · ${fmt(a.length_ft)} ft wide · ${fmt(a.height_ft)} ft high${r.source === 'user' ? '' : ` · detected (${esc(r.source)}${r.confidence != null ? `, ${Math.round(r.confidence * 100)}%` : ''})`}</p>` : ''}`;
+    ${a ? `<p class="small muted" style="margin:8px 0 0">Measured: ${fmtArea(a.measured_area_sqft, 1)} visible · ${fmtLen(a.length_ft)} wide · ${fmtLen(a.height_ft)} high${r.source === 'user' ? '' : ` · detected (${esc(r.source)}${r.confidence != null ? `, ${Math.round(r.confidence * 100)}%` : ''})`}</p>` : ''}`;
   const upd = (fn) => (e) => { fn(e.target); editor.draw(); renderRegionList(); markDirty(); };
   $('rpLabel').oninput = upd((el) => { r.label = el.value; });
   $('rpType').onchange = upd((el) => { r.type = el.value; r.sides = rtype(el.value).sides; renderRegionProps(); });
@@ -339,12 +359,16 @@ function renderScaleCard() {
   if (S.calDraft) {
     box.innerHTML = `<h3>How long is the yellow line?</h3>
       <div class="presets">
-        <button class="btn small" data-len="7">Door height (7 ft)</button>
-        <button class="btn small" data-len="4">Window height (4 ft)</button>
-        <button class="btn small" data-len="10">Floor to floor (10 ft)</button>
+        <button class="btn small" data-len="7">Door height (7 ft / 2.1 m)</button>
+        <button class="btn small" data-len="4">Window height (4 ft / 1.2 m)</button>
+        <button class="btn small" data-len="10">Floor to floor (10 ft / 3 m)</button>
       </div>
-      <div class="form"><label for="calLen">Length (ft)</label>
-        <input id="calLen" type="number" min="0.5" step="0.1" placeholder="e.g. 7"></div>
+      <div class="form"><label for="calLen">Length</label>
+        <div style="display:flex;gap:6px">
+          <input id="calLen" type="number" min="0.1" step="0.01" placeholder="${metric() ? 'e.g. 2.1' : 'e.g. 7'}" style="flex:1">
+          <select id="calUnit" aria-label="Unit" style="width:auto">
+            <option value="ft" ${metric() ? '' : 'selected'}>ft</option><option value="m" ${metric() ? 'selected' : ''}>m</option>
+          </select></div></div>
       <div style="display:flex;gap:8px;margin-top:10px">
         <button class="btn primary small" id="calApply">Apply scale</button>
         <button class="btn small" id="calCancel">Cancel</button></div>`;
@@ -360,8 +384,13 @@ function renderScaleCard() {
       toast('Scale set. Areas will update.');
     };
     box.querySelectorAll('[data-len]').forEach((b) => { b.onclick = () => apply(Number(b.dataset.len)); });
-    $('calApply').onclick = () => apply(Number($('calLen').value));
-    $('calLen').onkeydown = (e) => { if (e.key === 'Enter') apply(Number(e.target.value)); };
+    // Typed lengths may be in metres; the model works in feet.
+    const typed = () => {
+      const val = Number($('calLen').value);
+      return $('calUnit').value === 'm' ? Math.round((val / M_PER_FT) * 1000) / 1000 : val;
+    };
+    $('calApply').onclick = () => apply(typed());
+    $('calLen').onkeydown = (e) => { if (e.key === 'Enter') apply(typed()); };
     $('calCancel').onclick = () => { S.calDraft = null; editor.calDraft = null; editor.draw(); renderScaleCard(); };
     return;
   }
@@ -369,14 +398,108 @@ function renderScaleCard() {
   const src = v.scale ? 'user' : info.source;
   const label = { user: ['Calibrated', 'ok'], 'auto-door': ['Estimated from door', 'warn'],
     'auto-window': ['Estimated from windows', 'warn'], default: ['Not calibrated', 'fail'] }[src] || ['Unknown', 'warn'];
-  const note = v.scale ? `Reference line = ${v.scale.length_ft} ft.` : (info.note || '');
+  const note = v.scale ? `Reference line = ${fmt(v.scale.length_ft, 2)} ft (${fmt(v.scale.length_ft * M_PER_FT, 2)} m).` : (info.note || '');
+  const persp = info.perspective;
   box.innerHTML = `<div class="card-head"><h3>Scale</h3><span class="pill ${label[1]}">${label[0]}</span></div>
     <p class="small muted" style="margin:4px 0 8px">${esc(note)} Accurate scale is the biggest factor in cost accuracy.</p>
     <div style="display:flex;gap:8px">
       <button class="btn small" id="calStart">${v.scale ? 'Redraw reference' : 'Set reference length'}</button>
-      ${v.scale ? '<button class="btn small" id="calClear">Clear</button>' : ''}</div>`;
+      ${v.scale ? '<button class="btn small" id="calClear">Clear</button>' : ''}</div>
+    <div class="card-head" style="margin-top:12px"><h3>Perspective</h3>
+      <span class="pill ${v.plane ? 'ok' : ''}">${v.plane ? 'Corrected' : 'Not corrected'}</span></div>
+    <p class="small muted" style="margin:4px 0 8px">${v.plane
+      ? `Measuring in the straightened wall plane${persp ? ` (marked rectangle is ${persp.aspect}× as wide as tall)` : ''}. Drag the cyan corners to adjust.`
+      : 'Photo taken at an angle? Mark the 4 corners of a rectangle on the wall so far parts aren\'t under-measured.'}</p>
+    <div style="display:flex;gap:8px">
+      <button class="btn small" id="planeStart">${v.plane ? 'Redraw corners' : 'Straighten'}</button>
+      ${v.plane ? '<button class="btn small" id="planeClear">Clear</button>' : ''}</div>`;
   $('calStart').onclick = () => { editor.setTool('calibrate'); setToolButtons('calibrate'); };
   if ($('calClear')) $('calClear').onclick = () => { v.scale = null; editor.draw(); renderScaleCard(); markDirty(); };
+  $('planeStart').onclick = () => { editor.setTool('plane'); setToolButtons('plane'); };
+  if ($('planeClear')) $('planeClear').onclick = () => { v.plane = null; editor.draw(); renderScaleCard(); markDirty(); };
+}
+
+// ---- Smart select (AI click-to-outline)
+let smartSeq = 0;
+
+async function runSmart(points) {
+  const box = $('smartCard');
+  if (!points || !points.length) { S.smart = null; box.hidden = true; return; }
+  const seq = ++smartSeq;
+  box.hidden = false;
+  box.innerHTML = '<h3>✦ Smart select</h3><p class="small muted" style="margin:4px 0 0">Finding the outline… '
+    + '(the first click on a photo takes a few seconds)</p>';
+  try {
+    const pos = points.filter((p) => !p.neg).map((p) => [p.x, p.y]);
+    const neg = points.filter((p) => p.neg).map((p) => [p.x, p.y]);
+    if (!pos.length) { box.innerHTML = '<h3>✦ Smart select</h3><p class="small muted">Click on the surface first, then Ctrl+click to exclude parts.</p>'; return; }
+    const res = await api.smartSelect(S.project.id, view().id, pos, neg);
+    if (seq !== smartSeq) return; // a newer click superseded this one
+    const cands = res.candidates || [];
+    if (!cands.length) { box.innerHTML = '<h3>✦ Smart select</h3><p class="small muted">No clear outline there - try clicking nearer the middle of the surface.</p>'; return; }
+    // Default to the smallest outline SAM is confident in: people click a
+    // specific element (a pane, a door); "+ Larger" grows it to the wall or
+    // whole house. Defaulting to the top score often picked the whole house.
+    let pick = cands.findIndex((c) => c.score >= 0.85);
+    if (pick < 0) {
+      pick = 0;
+      cands.forEach((c, i) => { if (c.score > cands[pick].score) pick = i; });
+    }
+    S.smart = { cands, idx: pick };
+    renderSmartCard();
+  } catch (err) {
+    if (seq === smartSeq) box.innerHTML = `<h3>✦ Smart select</h3><p class="small muted">${esc(err.message)}</p>`;
+  }
+}
+
+function renderSmartCard() {
+  const sm = S.smart;
+  const box = $('smartCard');
+  if (!sm) { box.hidden = true; return; }
+  const c = sm.cands[sm.idx];
+  editor.setSmartPreview(c.points);
+  const typeOpts = Object.entries(S.catalog.region_types)
+    .map(([k, t]) => `<option value="${k}" ${k === editor.newType ? 'selected' : ''}>${esc(t.label)}</option>`).join('');
+  box.hidden = false;
+  box.innerHTML = `<div class="card-head"><h3>✦ Smart select</h3>
+      <span class="small muted">outline ${sm.idx + 1} of ${sm.cands.length} · ${(c.area_frac * 100).toFixed(1)}% of photo</span></div>
+    <div class="row">
+      <button class="btn small" id="smSmaller" ${sm.idx === 0 ? 'disabled' : ''} title="[">− Smaller</button>
+      <button class="btn small" id="smLarger" ${sm.idx === sm.cands.length - 1 ? 'disabled' : ''} title="]">+ Larger</button>
+    </div>
+    <div class="row">
+      <select id="smType" aria-label="Region type">${typeOpts}</select>
+      <button class="btn primary small" id="smAdd" title="Enter">Add region</button>
+      <button class="btn small" id="smCancel" title="Esc">Cancel</button>
+    </div>
+    <p class="small muted" style="margin:8px 0 0">Shift+click adds more of the surface, Ctrl+click excludes a part.</p>`;
+  $('smSmaller').onclick = () => { sm.idx = Math.max(0, sm.idx - 1); renderSmartCard(); };
+  $('smLarger').onclick = () => { sm.idx = Math.min(sm.cands.length - 1, sm.idx + 1); renderSmartCard(); };
+  $('smType').onchange = (e) => { editor.newType = e.target.value; $('newType').value = e.target.value; editor.draw(); };
+  $('smAdd').onclick = () => acceptSmart();
+  $('smCancel').onclick = () => { editor.clearSmart(); editor.draw(); S.smart = null; box.hidden = true; };
+}
+
+function acceptSmart() {
+  if (!S.smart) return;
+  const type = $('smType')?.value || editor.newType;
+  const frac = S.smart.cands[S.smart.idx].area_frac;
+  // An opening is cut out of the wall: a huge one would erase the wall.
+  if (rtype(type).opening && frac > 0.08
+      && !confirm(`This outline covers ${(frac * 100).toFixed(0)}% of the photo - that's more like a wall than a ${rtype(type).label.toLowerCase()}. `
+        + 'Windows and doors are cut out of the wall. Add it anyway?')) return;
+  editor.acceptSmart(type);
+  S.smart = null;
+  $('smartCard').hidden = true;
+  toast(`Added ${rtype(type).label.toLowerCase()}. Click the next surface, or switch to Select to fine-tune.`);
+}
+
+function findRegion(rid) {
+  for (const v of S.project.views) {
+    const r = v.regions.find((x) => x.id === rid);
+    if (r) return { view: v, region: r };
+  }
+  return null;
 }
 
 function setToolButtons(tool) {
@@ -392,6 +515,9 @@ function renderDesign() {
   S.designId = design().id;
   setHash();
   fillViewSelect($('designView'));
+  $('syncWrap').hidden = S.project.views.length < 2;
+  $('sceneToggleWrap').hidden = !v.has_scene;
+  $('sceneToggle').checked = v.respect_scene !== false;
   renderDesignTabs();
   $('imgBefore').src = api.imageUrl(S.project.id, v.id);
   updateRender();
@@ -402,7 +528,11 @@ function renderDesign() {
 function renderDesignTabs() {
   const tabs = S.project.designs.map((d) =>
     `<button data-design="${d.id}" class="${d.id === S.designId ? 'on' : ''}">${esc(d.name)}</button>`).join('');
+  const presets = (S.catalog.presets || []).map((p) =>
+    `<option value="${p.id}" title="${esc(p.summary)}">${esc(p.name)}</option>`).join('');
   $('designTabs').innerHTML = `${tabs}
+    <select id="presetSel" aria-label="New design from a preset" title="Start a design from a suggested material combination">
+      <option value="">+ From preset…</option>${presets}</select>
     <button data-dact="new" title="Start a new design from scratch">+ New</button>
     <button data-dact="dup" title="Copy this design to try variations">Duplicate</button>
     <button data-dact="rename">Rename</button>
@@ -459,13 +589,17 @@ function renderAssignments() {
       const a = d.assignments[r.id];
       const m = a && matById(a.material_id);
       const meas = areas[r.id];
-      const qty = meas ? (m?.calc.startsWith('railing') ? `${fmt(meas.length_ft)} ft` : `${fmt(meas.area_sqft, 0)} sq ft`) : '';
+      const qty = meas ? (m?.calc.startsWith('railing') ? fmtLen(meas.length_ft) : fmtArea(meas.area_sqft)) : '';
+      // Advice comes from the last saved estimate; only show it if it is for
+      // the material currently picked (it refreshes right after each save).
+      const adv = meas && meas.material_id === a?.material_id ? meas.advice || [] : [];
       html += `<div class="assign ${r.id === S.selAssign ? 'sel' : ''}" data-rid="${r.id}">
         <div class="name"><span class="dot" style="background:${t.color}"></span>${esc(r.label)}<span class="area">${qty}</span></div>
         <select data-mat="${r.id}" aria-label="Material for ${esc(r.label)}">${materialOptions(r.type, a?.material_id)}</select>
         ${m ? `<div class="swatches">${m.colors.map((c) =>
           `<button class="swatch ${c === (a.color || m.default_color) ? 'on' : ''}" style="background:${c}" data-color="${c}" data-for="${r.id}" title="${c}"></button>`).join('')}
           <input type="color" value="${a.color || m.default_color}" data-custom="${r.id}" title="Custom colour"></div>` : ''}
+        ${adv.length ? `<div class="advice">${adv.map((n) => `<div class="${n.level}">${n.level === 'caution' ? '⚠ ' : ''}${esc(n.text)}</div>`).join('')}</div>` : ''}
       </div>`;
     }
   }
@@ -475,7 +609,7 @@ function renderAssignments() {
   renderMaterialInfo();
 }
 
-function assign(rid, materialId, color) {
+function assign(rid, materialId, color, sync = true) {
   const d = design();
   if (!materialId) delete d.assignments[rid];
   else {
@@ -484,9 +618,56 @@ function assign(rid, materialId, color) {
     const keepColor = prev && prev.material_id === materialId ? prev.color : null;
     d.assignments[rid] = { material_id: materialId, color: color || keepColor || m.default_color };
   }
+  // Several photos of one house: give the matching surface (same type and
+  // name, e.g. "Main wall") in every other photo the same finish.
+  if (sync && S.project.views.length > 1 && $('syncViews').checked) {
+    const src = findRegion(rid);
+    if (!src) return;
+    const key = (r) => `${r.type}|${(r.label || '').trim().toLowerCase()}`;
+    for (const v of S.project.views) {
+      if (v.id === src.view.id) continue;
+      for (const r of v.regions) {
+        if (key(r) !== key(src.region)) continue;
+        if (!materialId) delete d.assignments[r.id];
+        else d.assignments[r.id] = { ...d.assignments[rid] };
+      }
+    }
+  }
+}
+
+function createFromPreset(presetId) {
+  const p = (S.catalog.presets || []).find((x) => x.id === presetId);
+  if (!p) return;
+  const assignments = {};
+  let n = 0;
+  for (const v of S.project.views) {
+    for (const r of v.regions) {
+      const a = p.assign[r.type];
+      if (a && r.include !== false) { assignments[r.id] = { material_id: a.material_id, color: a.color }; n++; }
+    }
+  }
+  const sameName = S.project.designs.filter((d) => d.name.startsWith(p.name)).length;
+  const d = { id: 'd_' + Math.random().toString(16).slice(2, 14), name: sameName ? `${p.name} ${sameName + 1}` : p.name,
+    assignments, preset: p.id };
+  S.project.designs.push(d);
+  S.designId = d.id;
+  renderDesign();
+  markDirty();
+  toast(`Created "${d.name}" - ${n} surfaces filled in. Adjust anything you like.`);
+}
+
+function renderPresetInfo() {
+  const d = design();
+  const p = d?.preset && (S.catalog.presets || []).find((x) => x.id === d.preset);
+  const box = $('presetInfo');
+  if (!p) { box.hidden = true; return; }
+  box.hidden = false;
+  box.innerHTML = `<h3>Why this combination</h3><p class="small muted" style="margin:0 0 6px">${esc(p.summary)}</p>
+    <ul class="small" style="margin:0;padding-left:18px">${p.why.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>`;
 }
 
 function renderMaterialInfo() {
+  renderPresetInfo();
   const d = design();
   const a = S.selAssign && d.assignments[S.selAssign];
   const m = a && matById(a.material_id);
@@ -499,11 +680,50 @@ function renderMaterialInfo() {
     <dt>Good to know</dt><dd>${esc(m.notes)}</dd></dl>`;
 }
 
+// The design stage shows one of: before/after compare, design gallery, material guide.
+function showStage(name) {
+  S.stage = name;
+  $('compare').hidden = name !== 'compare';
+  $('gallery').hidden = name !== 'gallery';
+  $('guide').hidden = name !== 'guide';
+  S.galleryOpen = name === 'gallery';
+  $('compareAllBtn').textContent = name === 'gallery' ? 'Back to editor' : 'Compare designs';
+  $('guideBtn').textContent = name === 'guide' ? 'Back to editor' : 'Material guide';
+}
+
+async function renderGuide() {
+  await save();
+  const box = $('guide');
+  box.innerHTML = '<p class="muted">Loading…</p>';
+  let rows;
+  try { rows = await api.materialGuide(S.project.id); } catch (e) { box.innerHTML = `<p class="muted">${esc(e.message)}</p>`; return; }
+  const region = view()?.regions.find((r) => r.id === S.selAssign);
+  const type = region?.type;
+  const current = region && design().assignments[region.id]?.material_id;
+  const typeLabel = (t) => rtype(t).label.toLowerCase();
+  if (type) {
+    rows.sort((a, b) => (b.applies_to.includes(type) - a.applies_to.includes(type)) || a.installed_per_unit - b.installed_per_unit);
+  }
+  box.innerHTML = `
+    <div class="card-head"><h3>${region ? `Options for <em>${esc(region.label)}</em>` : 'All materials'}</h3>
+      <span class="small muted">Installed cost = material + labour incl. wastage, at this project's rates</span></div>
+    ${region ? '' : '<p class="small muted" style="margin:4px 0 8px">Tip: select a surface in the panel on the right to see the options that suit it, cheapest first.</p>'}
+    <table><thead><tr><th>Material</th><th class="num">Installed cost</th><th>Durability</th><th>Maintenance</th><th>Suits</th>${region ? '<th></th>' : ''}</tr></thead><tbody>
+    ${rows.map((m) => {
+      const fits = !type || m.applies_to.includes(type);
+      return `<tr class="${type ? (fits ? 'fits' : 'nofit') : ''}">
+        <td>${esc(m.name)}<div class="formula">${esc(m.notes)}</div></td>
+        <td class="num">${fmtMoney(m.installed_per_unit)}<div class="formula">per ${esc(m.unit)}</div>
+          <div class="formula">${fmtMoney(m.material_per_unit)} + ${fmtMoney(m.labour_per_unit)} labour</div></td>
+        <td>${esc(m.durability)}</td><td>${esc(m.maintenance)}</td>
+        <td class="small">${esc(m.applies_to.map(typeLabel).join(', '))}</td>
+        ${region ? `<td>${m.material_id === current ? '<span class="pill ok">In use</span>'
+          : `<button class="btn small" data-use="${m.material_id}">Use</button>`}</td>` : ''}</tr>`;
+    }).join('')}</tbody></table>`;
+}
+
 async function setGallery(open) {
-  S.galleryOpen = open;
-  $('gallery').hidden = !open;
-  $('compare').hidden = open;
-  $('compareAllBtn').textContent = open ? 'Back to editor' : 'Compare designs';
+  showStage(open ? 'gallery' : 'compare');
   if (!open) return;
   await save();
   const v = view();
@@ -528,6 +748,7 @@ function renderEstimate() {
   $('reportBtn').href = api.reportUrl(S.project.id, d.id);
   $('contPct').value = S.project.settings?.contingency_pct ?? 5;
   $('taxPct').value = S.project.settings?.tax_pct ?? 18;
+  $('unitSel').value = metric() ? 'm' : 'ft';
   if (!e) { $('kpis').innerHTML = '<div class="empty">Could not compute the estimate.</div>'; return; }
   const s = e.summary;
   $('kpis').innerHTML = `
@@ -539,6 +760,12 @@ function renderEstimate() {
     <div class="kpi"><div class="label">Materials</div><div class="value">${fmtMoney(s.material_total)}</div></div>
     <div class="kpi"><div class="label">Labour</div><div class="value">${fmtMoney(s.labour_total)}</div></div>`;
   $('warnings').innerHTML = e.warnings.map((w) => `<div class="notice warn small">${esc(w)}</div>`).join('');
+  const adv = e.advice || [];
+  $('adviceCard').hidden = !adv.length;
+  $('adviceCard').innerHTML = adv.length ? `<h3>Suitability advice</h3>
+    <p class="small muted" style="margin:0">Does each material suit where you've used it? Points to check with your contractor:</p>
+    <ul>${adv.map((a) => `<li>${a.level === 'caution' ? '<strong>⚠ Check:</strong> ' : ''}<strong>${esc(a.material_name)}</strong>
+      <span class="muted">(${esc(a.regions.join(', '))})</span> - ${esc(a.text)}</li>`).join('')}</ul>` : '';
 
   $('catTable').innerHTML = e.categories.length ? `<table><thead><tr><th>Category</th><th class="num">Material</th>
     <th class="num">Labour</th><th class="num">Total</th></tr></thead><tbody>
@@ -553,7 +780,7 @@ function renderEstimate() {
   $('itemTables').innerHTML = e.items.map((it) => {
     const b = it.basis;
     return `<div class="item-block"><h4><span class="dot" style="background:${it.color}"></span>${esc(it.material_name)}
-      <span class="muted small">${b.linear ? `${fmt(b.length_ft)} running ft` : `${fmt(b.area_sqft)} sq ft`} · ${esc(it.regions.join(', '))}</span></h4>
+      <span class="muted small">${b.linear ? `${fmtLen(b.length_ft)} run` : fmtArea(b.area_sqft, 1)} · ${esc(it.regions.join(', '))}</span></h4>
       <table><thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Amount</th></tr></thead><tbody>
       ${it.lines.map((l) => `<tr><td>${esc(l.item)}<div class="formula">${esc(l.formula)}</div></td>
         <td class="num">${fmt(l.qty)} ${esc(l.unit)}</td><td class="num">${fmtMoney(l.rate)}</td><td class="num">${fmtMoney(l.amount)}</td></tr>`).join('')}
@@ -561,10 +788,12 @@ function renderEstimate() {
   }).join('') || '<p class="empty">Nothing to quantify yet.</p>';
 
   const rows = e.regions.filter((r) => !(rtype(r.type).opening && !r.material_id));
-  $('surfaceTable').innerHTML = `<table><thead><tr><th>Surface</th><th class="num">Area (sq ft)</th><th class="num">Width (ft)</th>
+  const toA = (sqft) => fmt(metric() ? sqft * SQM_PER_SQFT : sqft);
+  const toL = (ft) => fmt(metric() ? ft * M_PER_FT : ft);
+  $('surfaceTable').innerHTML = `<table><thead><tr><th>Surface</th><th class="num">Area (${metric() ? 'm²' : 'sq ft'})</th><th class="num">Width (${metric() ? 'm' : 'ft'})</th>
     <th class="num">Faces</th><th>Finish</th></tr></thead><tbody>
-    ${rows.map((r) => `<tr><td>${esc(r.label)}${S.project.views.length > 1 ? `<div class="formula">${esc(r.view_name)}</div>` : ''}</td>
-      <td class="num">${fmt(r.area_sqft)}${r.overridden ? ' *' : ''}</td><td class="num">${fmt(r.length_ft)}</td>
+    ${rows.map((r) => `<tr><td>${esc(r.label)}${S.project.views.length > 1 ? `<div class="formula">${esc(r.view_name)}${r.view_counted === false ? ' - photo not counted' : ''}</div>` : ''}</td>
+      <td class="num">${toA(r.area_sqft)}${r.overridden ? ' *' : ''}</td><td class="num">${toL(r.length_ft)}</td>
       <td class="num">${r.sides}</td><td>${esc(r.material_name)}${r.include ? '' : ' <span class="muted">(excluded)</span>'}</td></tr>`).join('')}
     </tbody></table><p class="small muted">Net of windows, doors and railings in front. * = entered manually.</p>`;
 
@@ -621,6 +850,13 @@ function bindEvents() {
     const id = e.target.dataset.rename;
     if (id) { S.project.views.find((v) => v.id === id).name = e.target.value; markDirty({ rerender: false }); }
   };
+  $('viewGrid').onchange = (e) => {
+    const id = e.target.dataset.count;
+    if (!id) return;
+    S.project.views.find((v) => v.id === id).include = e.target.checked;
+    renderPhotos();
+    markDirty({ rerender: false });
+  };
   $('viewGrid').onclick = (e) => {
     const id = e.target.dataset.remove;
     if (!id || !confirm('Remove this photo and its regions?')) return;
@@ -637,7 +873,11 @@ function bindEvents() {
   $('newType').innerHTML = Object.entries(S.catalog.region_types)
     .map(([k, t]) => `<option value="${k}">${esc(t.label)}</option>`).join('');
   $('newType').onchange = (e) => { if (editor) editor.newType = e.target.value; };
-  $('structView').onchange = (e) => { S.viewId = e.target.value; S.calDraft = null; renderStructure(); };
+  $('structView').onchange = (e) => {
+    S.viewId = e.target.value; S.calDraft = null; S.smart = null; $('smartCard').hidden = true;
+    editor?.clearSmart();
+    renderStructure();
+  };
   $('zoomFit').onclick = () => editor?.fit();
   $('regionList').onclick = (e) => {
     const li = e.target.closest('[data-id]');
@@ -660,17 +900,30 @@ function bindEvents() {
   };
   document.addEventListener('keydown', (e) => {
     if (S.step !== 'structure' || !editor || ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
+    if (editor.tool === 'smart' && S.smart) {
+      if (e.key === 'Enter') { e.preventDefault(); acceptSmart(); return; }
+      if (e.key === '[' || e.key === ']') {
+        S.smart.idx = Math.max(0, Math.min(S.smart.cands.length - 1, S.smart.idx + (e.key === ']' ? 1 : -1)));
+        renderSmartCard();
+        return;
+      }
+    }
     if (editor.key(e)) { e.preventDefault(); setToolButtons(editor.tool); return; }
-    const tools = { v: 'select', p: 'polygon', r: 'rect', c: 'calibrate' };
+    const tools = { v: 'select', p: 'polygon', r: 'rect', c: 'calibrate', s: 'plane' };
+    if (S.smartAvailable) tools.a = 'smart';
     const t = tools[e.key.toLowerCase()];
     if (t && !e.ctrlKey && !e.metaKey) { setToolButtons(t); editor.setTool(t); }
   });
 
   // Design
   $('designView').onchange = (e) => { S.viewId = e.target.value; renderDesign(); };
+  $('sceneToggle').onchange = (e) => { view().respect_scene = e.target.checked; markDirty(); };
   $('compareSlider').oninput = (e) => {
     $('afterWrap').style.clipPath = `inset(0 0 0 ${e.target.value}%)`;
     $('compare').style.setProperty('--split', `${e.target.value}%`);
+  };
+  $('designTabs').onchange = (e) => {
+    if (e.target.id === 'presetSel' && e.target.value) createFromPreset(e.target.value);
   };
   $('designTabs').onclick = async (e) => {
     const b = e.target.closest('button');
@@ -681,7 +934,8 @@ function bindEvents() {
       const n = S.project.designs.length;
       const nd = { id: 'd_' + Math.random().toString(16).slice(2, 14),
         name: act === 'dup' ? `${d.name} (copy)` : `Design ${String.fromCharCode(65 + (n % 26))}`,
-        assignments: act === 'dup' ? JSON.parse(JSON.stringify(d.assignments)) : {} };
+        assignments: act === 'dup' ? JSON.parse(JSON.stringify(d.assignments)) : {},
+        preset: act === 'dup' ? d.preset : null };
       S.project.designs.push(nd);
       S.designId = nd.id;
       renderDesign();
@@ -723,9 +977,24 @@ function bindEvents() {
       S.selAssign = row.dataset.rid;
       document.querySelectorAll('.assign').forEach((x) => x.classList.toggle('sel', x.dataset.rid === S.selAssign));
       renderMaterialInfo();
+      if (S.stage === 'guide') renderGuide();
     }
   };
   $('compareAllBtn').onclick = () => setGallery(!S.galleryOpen);
+  $('guideBtn').onclick = () => {
+    if (S.stage === 'guide') { showStage('compare'); return; }
+    showStage('guide');
+    renderGuide();
+  };
+  $('guide').onclick = (e) => {
+    const b = e.target.closest('[data-use]');
+    if (!b || !S.selAssign) return;
+    assign(S.selAssign, b.dataset.use);
+    renderAssignments();
+    markDirty();
+    showStage('compare');
+    toast('Material applied - rendering the new look.');
+  };
   $('gallery').onclick = async (e) => {
     const f = e.target.closest('[data-design]');
     if (!f) return;
@@ -753,6 +1022,12 @@ function bindEvents() {
   };
   $('contPct').onchange = setPct('contingency_pct');
   $('taxPct').onchange = setPct('tax_pct');
+  $('unitSel').onchange = (e) => {
+    S.project.settings ||= {};
+    S.project.settings.units = e.target.value;
+    renderEstimate();
+    markDirty();
+  };
   $('reportBtn').onclick = async (e) => {
     e.preventDefault();
     await save();
@@ -769,6 +1044,11 @@ async function boot() {
     document.body.innerHTML = '<p class="empty">Cannot reach the server. Is it running?</p>';
     return;
   }
+  try {
+    const h = await api.health();
+    S.smartAvailable = !!h.smart_select;
+  } catch { S.smartAvailable = false; }
+  $('smartTool').hidden = !S.smartAvailable;
   bindEvents();
   const m = location.hash.match(/^#\/p\/(\w+)(?:\/(\w+))?(?:\/(\w+))?/);
   if (m) await openProject(m[1], m[2], m[3]);

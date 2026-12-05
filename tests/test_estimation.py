@@ -134,6 +134,37 @@ def test_same_material_regions_are_grouped_before_rounding():
     assert e["items"][0]["basis"]["area_sqft"] == pytest.approx(2 * 1.25 * 9.25 * 3, rel=0.02)
 
 
+def test_suitability_advice_for_heavy_stone_on_parapet():
+    v = sample_view()
+    pid = next(r["id"] for r in v["regions"] if r["label"] == "Parapet wall")
+    e = estimate(_project({pid: {"material_id": "stone_cladding", "color": "#8f8172"}}), "d1")
+    row = next(r for r in e["regions"] if r["region_id"] == pid)
+    assert any(n["level"] == "caution" and "heavy" in n["text"] for n in row["advice"])
+    assert any("Parapet wall" in a["regions"] for a in e["advice"])
+
+
+def test_advice_flags_material_on_wrong_surface_and_dark_walls():
+    from backend.app.materials import suitability_notes
+    assert any(n["level"] == "caution" for n in suitability_notes("glass_railing", "wall", None))
+    assert any("Dark colours" in n["text"] for n in suitability_notes("paint_emulsion", "wall", "#2f3b45"))
+    assert not any("Dark colours" in n["text"] for n in suitability_notes("paint_emulsion", "wall", "#f2ede4"))
+
+
+def test_material_guide_prices_every_material_consistently():
+    from backend.app.estimate import material_guide
+    guide = {g["material_id"]: g for g in material_guide()}
+    assert len(guide) == len(MATERIALS_BY_ID)
+    paint = guide["paint_emulsion"]
+    # 1000 sq ft: 18 L paint + 7 L primer + labour, per sq ft
+    expected = (18 * 360 + 7 * 190) / 1000 + 14
+    assert paint["installed_per_unit"] == pytest.approx(expected, abs=0.1)
+    assert guide["glass_railing"]["unit"] == "running ft"
+    assert guide["stone_cladding"]["installed_per_unit"] > paint["installed_per_unit"]
+    # project rate overrides flow through
+    dearer = {g["material_id"]: g for g in material_guide({"labour_paint_sqft": 30})}
+    assert dearer["paint_emulsion"]["labour_per_unit"] == pytest.approx(30, abs=0.01)
+
+
 def test_uncertainty_reflects_scale_source():
     v = sample_view()
     wall_id = next(r["id"] for r in v["regions"] if r["label"] == "Main wall")

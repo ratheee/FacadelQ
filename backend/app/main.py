@@ -20,10 +20,12 @@ from fastapi import Body, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import detection, quality, sample, storage
-from .estimate import estimate
-from .geometry import measure_view
-from .materials import REGION_TYPES, catalog
+from . import detection, quality, sample, smartselect, storage
+from .estimate import estimate, material_guide
+from .geometry import resolve_scale
+from .materials import PRESETS, REGION_TYPES, catalog
+
+PRESET_IDS = {p["id"] for p in PRESETS}
 from .render import render_view
 from .report import build_report
 
@@ -34,14 +36,24 @@ FRONTEND = Path(__file__).resolve().parents[2] / "frontend"
 MAX_IMAGE_BYTES = 40 * 1024 * 1024
 MAX_VIDEO_BYTES = 300 * 1024 * 1024
 
-app = FastAPI(title="Exterior Renovation Planner", version="1.0")
+app = FastAPI(title="FacadeIQ - Exterior Renovation Planner", version="1.1")
 storage.init()
 
-if detection.detector_name() == "segformer":
-    # Warm the model up in the background so the first upload isn't slow
-    # (load ~20 s on CPU; first run also downloads ~110 MB of weights).
+if detection.detector_name() == "segformer" and os.environ.get("PRELOAD_MODELS", "1") == "1":
+    # Warm the models up in the background so the first upload / click isn't
+    # slow (load ~20 s on CPU; the first run also downloads the weights:
+    # ~110 MB SegFormer, ~40 MB SlimSAM).
     import threading
-    threading.Thread(target=detection._load_segformer, daemon=True).start()
+
+    def _warm():
+        from . import grounding
+        detection._load_segformer()
+        if smartselect.available():
+            smartselect.load()
+        if grounding.available():
+            grounding.load()
+
+    threading.Thread(target=_warm, daemon=True).start()
 
 
 # ---------------------------------------------------------------- helpers
@@ -80,11 +92,50 @@ def _load_image(pid: str, vid: str):
     return img
 
 
+def _scene_path(pid: str, vid: str) -> Path:
+    return storage.project_dir(pid) / "views" / f"{vid}_scene.png"
+
+
+def _save_scene(pid: str, vid: str, scene, width: int, height: int):
+    """Persist the AI scene map at the photo's resolution (nearest-neighbour)."""
+    path = _scene_path(pid, vid)
+    if scene is None:
+        path.unlink(missing_ok=True)
+        return
+    full = cv2.resize(scene, (width, height), interpolation=cv2.INTER_NEAREST)
+    cv2.imwrite(str(path), full)
+
+
+_SCENE_CACHE: dict = {}
+
+
+def _load_scene(pid: str, view: dict):
+    """Scene map for a view (cached by file mtime), or None."""
+    path = _scene_path(pid, view["id"])
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return None
+    key = (str(path), mtime)
+    if key not in _SCENE_CACHE:
+        if len(_SCENE_CACHE) > 16:
+            _SCENE_CACHE.clear()
+        _SCENE_CACHE[key] = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    return _SCENE_CACHE[key]
+
+
+def _estimate(doc: dict, did: str) -> dict:
+    return estimate(doc, did, scene_loader=lambda v: _load_scene(doc["id"], v))
+
+
 def _render_path(pid: str, view: dict, design: dict) -> Path:
     """Render (or reuse a cached render of) one view under one design."""
     ids = {r["id"] for r in view.get("regions", [])}
-    key_src = json.dumps({"regions": view.get("regions"), "scale": view.get("scale"),
-                          "a": {k: v for k, v in design.get("assignments", {}).items() if k in ids}, "v": 4},
+    scene_file = _scene_path(pid, view["id"])
+    key_src = json.dumps({"regions": view.get("regions"), "scale": view.get("scale"), "plane": view.get("plane"),
+                          "respect_scene": view.get("respect_scene", True),
+                          "scene": scene_file.stat().st_mtime if scene_file.exists() else None,
+                          "a": {k: v for k, v in design.get("assignments", {}).items() if k in ids}, "v": 5},
                          sort_keys=True)
     key = hashlib.sha1(key_src.encode()).hexdigest()[:16]
     out_dir = storage.project_dir(pid) / "renders"
@@ -92,7 +143,7 @@ def _render_path(pid: str, view: dict, design: dict) -> Path:
     path = out_dir / f"{view['id']}_{key}.jpg"
     if not path.exists():
         img = _load_image(pid, view["id"])
-        result = render_view(img, view, design.get("assignments", {}))
+        result = render_view(img, view, design.get("assignments", {}), _load_scene(pid, view))
         tmp = path.with_suffix(".tmp.jpg")
         cv2.imwrite(str(tmp), result, [cv2.IMWRITE_JPEG_QUALITY, 90])
         os.replace(tmp, path)
@@ -123,19 +174,21 @@ def _clean_region(r: dict) -> dict:
 def _attach_scale(doc: dict) -> dict:
     """Add derived scale info (read-only) to each view for the client."""
     for v in doc.get("views", []):
-        v["scale_info"] = measure_view(v)["scale"] if v.get("regions") is not None else None
+        v["scale_info"] = resolve_scale(v)
+        v["has_scene"] = _scene_path(doc["id"], v["id"]).exists()
     return doc
 
 
-def _add_view(doc: dict, img, name: str, q: dict) -> dict:
+def _add_view(doc: dict, img, name: str, q: dict, counted: bool = True) -> dict:
     vid = storage.new_id("v")
     path = _image_path(doc["id"], vid)
     path.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(path), img, [cv2.IMWRITE_JPEG_QUALITY, 92])
     det = detection.detect(img)
+    _save_scene(doc["id"], vid, det.get("scene"), img.shape[1], img.shape[0])
     view = {"id": vid, "name": name, "width": img.shape[1], "height": img.shape[0],
             "quality": q, "detector": det["detector"], "detector_note": det["note"],
-            "regions": det["regions"], "scale": None}
+            "regions": det["regions"], "scale": None, "plane": None, "include": counted, "respect_scene": True}
     doc["views"].append(view)
     return view
 
@@ -143,7 +196,30 @@ def _add_view(doc: dict, img, name: str, q: dict) -> dict:
 # ---------------------------------------------------------------- routes
 @app.get("/api/health")
 def health():
-    return {"ok": True, "detector": detection.detector_name()}
+    return {"ok": True, "detector": detection.detector_name(), "smart_select": smartselect.available()}
+
+
+@app.post("/api/projects/{pid}/views/{vid}/smart-select")
+def smart_select(pid: str, vid: str, body: dict = Body(...)):
+    """Click-to-select: outlines of the surface under the click(s), small to large."""
+    if not smartselect.available():
+        raise HTTPException(503, "Smart select needs the AI models (requirements-ai.txt).")
+    doc = _project(pid)
+    _view(doc, vid)
+    try:
+        pts = [[float(p[0]), float(p[1])] for p in body.get("points", [])][:8]
+        neg = [[float(p[0]), float(p[1])] for p in body.get("negative", [])][:8]
+    except (TypeError, ValueError, IndexError):
+        raise HTTPException(400, "points must be [[x, y], ...]")
+    if not pts:
+        raise HTTPException(400, "Click at least one point.")
+    path = _image_path(pid, vid)
+    img = _load_image(pid, vid)
+    try:
+        cands = smartselect.select(f"{path}:{path.stat().st_mtime}", img, pts, neg)
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc))
+    return {"candidates": cands}
 
 
 @app.get("/api/catalog")
@@ -188,7 +264,13 @@ def save_project(pid: str, body: dict = Body(...)):
             sc = v.get("scale")
             base["scale"] = ({"p1": sc["p1"], "p2": sc["p2"], "length_ft": float(sc["length_ft"])}
                              if sc and sc.get("p1") and sc.get("p2") and sc.get("length_ft") else None)
+            pl = (v.get("plane") or {}).get("points") or []
+            base["plane"] = ({"points": [[float(p[0]), float(p[1])] for p in pl]}
+                             if len(pl) == 4 and all(len(p) == 2 for p in pl) else None)
+            base["include"] = v.get("include", base.get("include", True)) is not False
+            base["respect_scene"] = v.get("respect_scene", base.get("respect_scene", True)) is not False
             base.pop("scale_info", None)
+            base.pop("has_scene", None)
             views.append(base)
         removed = set(by_id) - {v["id"] for v in views}
         designs = []
@@ -198,19 +280,22 @@ def save_project(pid: str, body: dict = Body(...)):
                 if isinstance(a, dict) and a.get("material_id"):
                     assignments[str(rid)] = {"material_id": str(a["material_id"]), "color": str(a.get("color") or "")[:9] or None}
             designs.append({"id": str(d.get("id") or storage.new_id("d")), "name": str(d.get("name") or "Design")[:60],
-                            "assignments": assignments})
+                            "assignments": assignments,
+                            "preset": d.get("preset") if d.get("preset") in PRESET_IDS else None})
         doc = dict(current)
         doc.update({
             "name": str(body.get("name") or current["name"])[:80], "views": views,
             "designs": designs or current["designs"],
             "rates": {k: float(v) for k, v in (body.get("rates") or {}).items() if isinstance(v, (int, float))},
             "settings": {"contingency_pct": float((body.get("settings") or {}).get("contingency_pct", 5)),
-                         "tax_pct": float((body.get("settings") or {}).get("tax_pct", 18))},
+                         "tax_pct": float((body.get("settings") or {}).get("tax_pct", 18)),
+                         "units": "m" if (body.get("settings") or {}).get("units") == "m" else "ft"},
         })
         doc = storage.save(doc)
     for vid in removed:
         try:
             _image_path(pid, vid).unlink(missing_ok=True)
+            _scene_path(pid, vid).unlink(missing_ok=True)
         except OSError:
             pass
     return _attach_scale(doc)
@@ -227,7 +312,7 @@ def delete_project(pid: str):
 def upload_media(pid: str, files: list[UploadFile] = File(...)):
     _project(pid)
     accepted, rejected = [], []
-    candidates = []  # (name, image)
+    candidates = []  # (name, image, counted)
     for f in files[:12]:
         name = f.filename or "upload"
         ext = os.path.splitext(name)[1].lower()
@@ -239,8 +324,11 @@ def upload_media(pid: str, files: list[UploadFile] = File(...)):
             frames = quality.extract_video_frames(data, ext or ".mp4")
             if not frames:
                 rejected.append({"file": name, "reason": "Could not read frames from this video. Try MP4, or upload photos instead."})
+            # Frames of one walk-around usually show the same walls: only the
+            # first is counted in the estimate by default (the user can tick
+            # others, e.g. if the video goes round to another side).
             for i, fr in enumerate(frames, 1):
-                candidates.append((f"{os.path.splitext(name)[0]} - frame {i}", fr))
+                candidates.append((f"{os.path.splitext(name)[0]} - frame {i}", fr, i == 1))
             continue
         if len(data) > MAX_IMAGE_BYTES:
             rejected.append({"file": name, "reason": "Image is larger than 40 MB."})
@@ -249,17 +337,17 @@ def upload_media(pid: str, files: list[UploadFile] = File(...)):
         if img is None:
             rejected.append({"file": name, "reason": "This file is not a readable image (use JPG, PNG or WEBP)."})
             continue
-        candidates.append((os.path.splitext(name)[0], img))
+        candidates.append((os.path.splitext(name)[0], img, True))
 
     with storage.project_lock(pid):
         doc = _project(pid)
-        for name, img in candidates:
+        for name, img, counted in candidates:
             q = quality.assess(img)  # assess at original resolution
             if not q["usable"]:
                 rejected.append({"file": name, "reason": " ".join(c["message"] for c in q["checks"] if c["status"] == "fail"),
                                  "quality": q})
                 continue
-            view = _add_view(doc, quality.normalise(img), name[:60] or f"View {len(doc['views']) + 1}", q)
+            view = _add_view(doc, quality.normalise(img), name[:60] or f"View {len(doc['views']) + 1}", q, counted)
             accepted.append({"view_id": view["id"], "name": view["name"], "quality": q,
                              "regions": len(view["regions"]), "detector": view["detector"]})
         doc = storage.save(doc) if accepted else doc
@@ -270,6 +358,7 @@ def upload_media(pid: str, files: list[UploadFile] = File(...)):
 def redetect(pid: str, vid: str):
     img = _load_image(pid, vid)
     det = detection.detect(img)
+    _save_scene(pid, vid, det.get("scene"), img.shape[1], img.shape[0])
     with storage.project_lock(pid):
         doc = _project(pid)
         view = _view(doc, vid)
@@ -300,17 +389,28 @@ def view_render(pid: str, vid: str, design: str | None = Query(None)):
 @app.get("/api/projects/{pid}/estimate")
 def project_estimate(pid: str, design: str | None = Query(None)):
     doc = _project(pid)
-    return estimate(doc, _design(doc, design)["id"])
+    return _estimate(doc, _design(doc, design)["id"])
+
+
+@app.get("/api/projects/{pid}/material-guide")
+def project_material_guide(pid: str):
+    """Every material side by side, priced with this project's rates."""
+    return material_guide(_project(pid).get("rates"))
 
 
 @app.get("/api/projects/{pid}/report.pdf")
 def project_report(pid: str, design: str | None = Query(None)):
     doc = _project(pid)
     d = _design(doc, design)
-    est = estimate(doc, d["id"])
-    images = [(v.get("name") or "View", str(_image_path(pid, v["id"])), str(_render_path(pid, v, d)))
+    est = _estimate(doc, d["id"])
+    images = [((v.get("name") or "View") + ("" if v.get("include", True) is not False else " (preview only, not counted)"),
+               str(_image_path(pid, v["id"])), str(_render_path(pid, v, d)))
               for v in doc.get("views", [])]
-    pdf = build_report(doc, est, images)
+    others = []
+    for od in doc.get("designs", []):
+        s = est["summary"] if od["id"] == d["id"] else _estimate(doc, od["id"])["summary"]
+        others.append({"name": od["name"], "selected": od["id"] == d["id"], **s})
+    pdf = build_report(doc, est, images, others)
     safe = "".join(ch for ch in f"{doc['name']}-{d['name']}" if ch.isalnum() or ch in " -_").strip() or "estimate"
     return Response(pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{safe}.pdf"'})
@@ -361,4 +461,15 @@ def create_sample():
     return _attach_scale(storage.save(doc))
 
 
-app.mount("/", StaticFiles(directory=FRONTEND, html=True), name="frontend")
+class RevalidatingStaticFiles(StaticFiles):
+    """Frontend files with `Cache-Control: no-cache`: browsers re-check them on
+    every load (cheap - unchanged files answer 304 via ETag), so an update is
+    never hidden behind a stale cached page."""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+app.mount("/", RevalidatingStaticFiles(directory=FRONTEND, html=True), name="frontend")

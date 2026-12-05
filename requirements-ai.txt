@@ -1,12 +1,16 @@
-# Optional: AI structure detection with a SegFormer semantic-segmentation model
-# (ADE20K, 150 classes incl. wall, building, windowpane, door, railing, column).
-# Without these the app falls back to the classical-CV detector.
+# AI structure detection: SegFormer semantic segmentation (ADE20K) finds the
+# building outline and separates it from sky, trees and ground.
+# Installed by default by run.ps1 / run.sh (set SKIP_AI=1 to skip).
+# Without it the app falls back to a much weaker classical detector.
 #
-# CPU-only PyTorch (much smaller download):
-#   pip install torch --index-url https://download.pytorch.org/whl/cpu
-#   pip install -r requirements-ai.txt
-#
-# The model (~110 MB) downloads from Hugging Face on first detection.
-# Override with SEG_MODEL=<hf model id>; force the fallback with DETECTOR=heuristic.
+# CPU-only PyTorch build (far smaller download than the CUDA build):
+--extra-index-url https://download.pytorch.org/whl/cpu
 torch>=2.2
 transformers>=4.40
+# Models download from Hugging Face on first start (all Apache-2.0 / open):
+#   SegFormer-B2 (ADE20K)       ~110 MB - scene segmentation (building, sky, plants, ground...)
+#   SlimSAM (Segment Anything)  ~40 MB  - building silhouette, box refinement, click-to-select
+#   Grounding DINO (tiny)       ~660 MB - finds "window", "glass door", "door", "pillar",
+#                                         "balcony", "railing", "gate" by name
+# Overrides: SEG_MODEL, SAM_MODEL (e.g. facebook/sam-vit-base), GDINO_MODEL;
+# switches: DETECTOR=heuristic (no AI detection), SMART_SELECT=off, GROUNDING=off.

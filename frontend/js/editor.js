@@ -28,7 +28,7 @@ function distToSegment(p, a, b) {
 }
 
 export class RegionEditor {
-  constructor(canvas, hintEl, { regionTypes, onChange, onSelect, onCalibrate }) {
+  constructor(canvas, hintEl, { regionTypes, onChange, onSelect, onCalibrate, onPlane, onSmart }) {
     this.c = canvas;
     this.ctx = canvas.getContext('2d');
     this.hintEl = hintEl;
@@ -36,6 +36,11 @@ export class RegionEditor {
     this.onChange = onChange;
     this.onSelect = onSelect;
     this.onCalibrate = onCalibrate;
+    this.onPlane = onPlane;
+    this.onSmart = onSmart;
+    this.planeDraft = null;   // facade-plane corners being placed
+    this.smartPoints = [];    // smart-select clicks: {x, y, neg}
+    this.smartPreview = null; // outline polygon proposed by the AI
     this.view = null;
     this.img = null;
     this.t = { s: 1, ox: 0, oy: 0 };
@@ -75,6 +80,8 @@ export class RegionEditor {
   setTool(tool) {
     this.tool = tool;
     this.draft = null;
+    this.planeDraft = null;
+    if (tool !== 'smart') this.clearSmart();
     if (tool !== 'calibrate') this.calDraft = null;
     this.c.style.cursor = tool === 'select' ? 'default' : 'crosshair';
     this.updateHint();
@@ -154,6 +161,8 @@ export class RegionEditor {
       const sel = this.region(this.selected);
       const vi = this.hitVertex(p, sel);
       if (vi >= 0) { this.drag = { mode: 'vertex', idx: vi, moved: false }; return; }
+      const pi = this.view.plane ? this.hitVertex(p, this.view.plane) : -1;
+      if (pi >= 0) { this.drag = { mode: 'planeVertex', idx: pi, moved: false }; return; }
       const hit = this.hitRegion(p);
       if (hit) {
         if (hit.id !== this.selected) this.select(hit.id);
@@ -179,6 +188,25 @@ export class RegionEditor {
     } else if (this.tool === 'calibrate') {
       this.calDraft = [this.clamp(p), this.clamp(p)];
       this.drag = { mode: 'cal' };
+    } else if (this.tool === 'smart') {
+      // Click: new selection. Shift+click: add to it. Ctrl/Cmd+click: exclude.
+      const neg = e.ctrlKey || e.metaKey;
+      if (!e.shiftKey && !neg) this.smartPoints = [];
+      const [x, y] = this.clamp(p);
+      this.smartPoints.push({ x, y, neg });
+      this.smartPreview = null;
+      this.draw();
+      this.onSmart?.(this.smartPoints);
+    } else if (this.tool === 'plane') {
+      (this.planeDraft ||= []).push(this.clamp(p));
+      if (this.planeDraft.length === 4) {
+        this.view.plane = { points: this.planeDraft.map(([x, y]) => [Math.round(x * 10) / 10, Math.round(y * 10) / 10]) };
+        this.planeDraft = null;
+        this.setTool('select');
+        this.onChange?.();
+        this.onPlane?.();
+      }
+      this.draw();
     }
   }
 
@@ -190,7 +218,7 @@ export class RegionEditor {
     if (!d) {
       if (this.tool === 'select') {
         const sel = this.region(this.selected);
-        const overVertex = this.hitVertex(p, sel) >= 0;
+        const overVertex = this.hitVertex(p, sel) >= 0 || (this.view.plane && this.hitVertex(p, this.view.plane) >= 0);
         const hit = this.hitRegion(p);
         this.hover = hit?.id || null;
         this.c.style.cursor = overVertex ? 'pointer' : hit ? 'move' : 'grab';
@@ -204,6 +232,9 @@ export class RegionEditor {
       this.userZoomed = true;
     } else if (d.mode === 'vertex') {
       this.region(this.selected).points[d.idx] = this.clamp(p);
+      d.moved = true;
+    } else if (d.mode === 'planeVertex') {
+      this.view.plane.points[d.idx] = this.clamp(p);
       d.moved = true;
     } else if (d.mode === 'move') {
       const dx = p[0] - d.start[0], dy = p[1] - d.start[1];
@@ -221,7 +252,7 @@ export class RegionEditor {
     const d = this.drag;
     this.drag = null;
     if (!d) return;
-    if (d.mode === 'vertex' || d.mode === 'move') {
+    if (d.mode === 'vertex' || d.mode === 'move' || d.mode === 'planeVertex') {
       if (d.moved) this.onChange?.();
     } else if (d.mode === 'rect') {
       const [x0, y0] = d.start, [x1, y1] = d.end;
@@ -287,7 +318,8 @@ export class RegionEditor {
 
   key(e) {
     if (e.key === 'Escape') {
-      this.draft = null; this.calDraft = null;
+      this.draft = null; this.calDraft = null; this.planeDraft = null;
+      if (this.smartPreview || this.smartPoints.length) { this.clearSmart(); this.onSmart?.(null); this.draw(); return true; }
       if (this.tool !== 'select') this.setTool('select');
       this.draw();
       return true;
@@ -297,6 +329,27 @@ export class RegionEditor {
     return false;
   }
 
+  // ---------------------------------------------------------------- smart select
+  setSmartPreview(points) {
+    this.smartPreview = points;
+    this.draw();
+  }
+
+  clearSmart() {
+    this.smartPoints = [];
+    this.smartPreview = null;
+  }
+
+  acceptSmart(type) {
+    if (!this.smartPreview) return;
+    const prevType = this.newType;
+    if (type) this.newType = type;
+    this.addRegion(this.smartPreview, { keepTool: true });
+    this.newType = prevType;
+    this.clearSmart();
+    this.draw();
+  }
+
   // ---------------------------------------------------------------- edits
   finishPolygon() {
     if (this.draft && this.draft.length >= 3) this.addRegion(this.draft);
@@ -304,16 +357,16 @@ export class RegionEditor {
     this.draw();
   }
 
-  addRegion(points) {
+  addRegion(points, { keepTool = false } = {}) {
     const info = this.types[this.newType] || this.types.other;
     const sameType = this.regions().filter((r) => r.type === this.newType).length;
     const region = {
       id: newRegionId(), type: this.newType, label: `${info.label} ${sameType + 1}`,
       points: points.map(([x, y]) => [Math.round(x * 10) / 10, Math.round(y * 10) / 10]),
-      source: 'user', include: true, sides: info.sides,
+      source: keepTool ? 'smart-select' : 'user', include: true, sides: info.sides,
     };
     this.view.regions.push(region);
-    this.setTool('select');
+    if (!keepTool) this.setTool('select');
     this.select(region.id);
     this.onChange?.();
   }
@@ -332,6 +385,8 @@ export class RegionEditor {
       polygon: 'Click to place corners. Click the first corner, double-click or press Enter to finish. Esc cancels.',
       rect: 'Drag to draw a rectangle - quickest for windows, doors and wall panels.',
       calibrate: 'Draw a line along something whose real length you know - a door height (usually 7 ft) works well.',
+      smart: 'Click a surface - a glass door, a wall, a pillar - and the AI outlines it. Shift+click adds more of it, Ctrl+click excludes a part. Then choose its type and press Add (or Enter).',
+      plane: 'Photo taken at an angle? Click the 4 corners of something rectangular and flat on the wall - the wall itself, or a large window. Areas are then measured as if you stood straight in front.',
     };
     this.hintEl.textContent = hints[this.tool] || '';
   }
@@ -383,6 +438,57 @@ export class RegionEditor {
     if (labelFor && labelFor.points.length) {
       const xs = labelFor.points.map((p) => p[0]), ys = labelFor.points.map((p) => p[1]);
       this.label(labelFor.label, (Math.min(...xs) + Math.max(...xs)) / 2, Math.min(...ys), px);
+    }
+
+    // Smart-select proposal and its clicks
+    if (this.smartPreview?.length) {
+      const color = (this.types[this.newType] || this.types.other).color;
+      ctx.beginPath();
+      this.smartPreview.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+      ctx.closePath();
+      ctx.globalAlpha = 0.35;
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.lineWidth = 2.5 * px;
+      ctx.strokeStyle = '#fff';
+      ctx.setLineDash([7 * px, 5 * px]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    for (const sp of this.smartPoints) {
+      ctx.beginPath();
+      ctx.arc(sp.x, sp.y, 7 * px, 0, Math.PI * 2);
+      ctx.fillStyle = sp.neg ? '#e15759' : '#2ca02c';
+      ctx.fill();
+      ctx.lineWidth = 2 * px;
+      ctx.strokeStyle = '#fff';
+      ctx.stroke();
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(sp.x - 4 * px, sp.y - 1 * px, 8 * px, 2 * px);
+      if (!sp.neg) ctx.fillRect(sp.x - 1 * px, sp.y - 4 * px, 2 * px, 8 * px);
+    }
+
+    // Facade plane (perspective correction) - placed or being placed
+    const planePts = this.planeDraft || this.view?.plane?.points;
+    if (planePts?.length) {
+      const pts = this.planeDraft && this.cursor ? [...planePts, this.clamp(this.cursor)] : planePts;
+      ctx.beginPath();
+      pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+      if (!this.planeDraft) ctx.closePath();
+      ctx.lineWidth = 2 * px;
+      ctx.strokeStyle = '#22d3ee';
+      ctx.setLineDash([10 * px, 6 * px]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      for (const [x, y] of planePts) {
+        ctx.fillStyle = '#22d3ee';
+        ctx.fillRect(x - 5 * px, y - 5 * px, 10 * px, 10 * px);
+      }
+      if (!this.planeDraft) {
+        const top = planePts.reduce((a, b) => (b[1] < a[1] ? b : a));
+        this.label('facade plane', top[0], top[1], px, '#22d3ee', '#000');
+      }
     }
 
     // Calibration line (confirmed or being drawn)

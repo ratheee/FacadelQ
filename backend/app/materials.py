@@ -181,6 +181,128 @@ MATERIALS = [
 
 MATERIALS_BY_ID = {m["id"]: m for m in MATERIALS}
 
+# Design presets: a suitable material + colour for each surface type, with the
+# reasoning a homeowner needs ("which material suits where, and why").
+# Openings (windows, doors) are left as they are.
+PRESETS = [
+    {
+        "id": "modern", "name": "Modern contemporary",
+        "summary": "Crisp light walls, dark accents, warm wood and glass.",
+        "why": [
+            "Light walls keep the house cool and make dark ACP and wood accents stand out.",
+            "Glass railings keep balconies open and bright; toughened glass is durable.",
+            "Stone on pillars adds texture at eye level where it is seen and touched most.",
+        ],
+        "assign": {
+            "wall": ("paint_emulsion", "#f2ede4"), "parapet": ("acp_panel", "#2e2f33"),
+            "roof_edge": ("paint_emulsion", "#4a4e57"), "balcony": ("hpl_wood", "#9b6a43"),
+            "pillar": ("stone_cladding", "#8f8172"), "railing": ("glass_railing", "#cfe3e6"),
+            "gate": ("acp_panel", "#2e2f33"), "other": ("paint_emulsion", "#c8d3da"),
+        },
+    },
+    {
+        "id": "classic", "name": "Classic warm",
+        "summary": "Sand-texture walls with exposed-brick accents and black metalwork.",
+        "why": [
+            "Textured coating hides hairline cracks and lasts 8-10 years.",
+            "Brick cladding on parapet and balcony gives a traditional look without adding load.",
+            "Painted MS railings are the most economical and suit a classic style.",
+        ],
+        "assign": {
+            "wall": ("texture_finish", "#e8dcc4"), "parapet": ("brick_cladding", "#a4553a"),
+            "roof_edge": ("paint_emulsion", "#f2ede4"), "balcony": ("brick_cladding", "#a4553a"),
+            "pillar": ("elevation_tile", "#c4b59d"), "railing": ("ms_railing", "#2b2b2b"),
+            "gate": ("enamel_metal", "#2b2b2b"), "other": ("texture_finish", "#d9c7a7"),
+        },
+    },
+    {
+        "id": "low_maintenance", "name": "Low maintenance",
+        "summary": "Finishes that need the least repainting and cleaning.",
+        "why": [
+            "Mid-tone textured walls hide dust and rain streaks far better than white paint.",
+            "Tiles and stone on the most exposed parts (parapet, pillars) need only washing.",
+            "Stainless steel railings and ACP gate panels never need repainting.",
+        ],
+        "assign": {
+            "wall": ("texture_finish", "#d9c7a7"), "parapet": ("elevation_tile", "#9a9590"),
+            "roof_edge": ("texture_finish", "#7a6a5a"), "balcony": ("elevation_tile", "#5d5b58"),
+            "pillar": ("stone_cladding", "#6e6458"), "railing": ("ss_railing", "#c9ccce"),
+            "gate": ("acp_panel", "#8a8f95"), "other": ("texture_finish", "#c9a27e"),
+        },
+    },
+    {
+        "id": "budget", "name": "Budget refresh",
+        "summary": "A fresh look using paint only - the lowest-cost option.",
+        "why": [
+            "Exterior emulsion is the cheapest way to transform a facade (repaint every 5-7 years).",
+            "A darker band on slab edges and pillars adds definition at no extra cost.",
+            "Existing railings and gates are simply repainted with enamel.",
+        ],
+        "assign": {
+            "wall": ("paint_emulsion", "#e8dcc4"), "parapet": ("paint_emulsion", "#c9a27e"),
+            "roof_edge": ("paint_emulsion", "#7a6a5a"), "balcony": ("paint_emulsion", "#c9a27e"),
+            "pillar": ("paint_emulsion", "#7a6a5a"), "railing": ("enamel_metal", "#2b2b2b"),
+            "gate": ("enamel_metal", "#2b2b2b"), "other": ("paint_emulsion", "#d9c7a7"),
+        },
+    },
+]
+
+
+def _luminance(hex_color: str | None) -> float:
+    h = (hex_color or "#cccccc").lstrip("#")
+    try:
+        r, g, b = (int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    except ValueError:
+        return 0.5
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+UPPER_LEVEL = {"parapet", "balcony", "roof_edge"}
+
+
+def suitability_notes(material_id: str, region_type: str, color: str | None) -> list[dict]:
+    """Structure-aware advice for one material on one kind of surface.
+
+    Answers "does this material suit this part of my building?" with the
+    practical caveats a contractor would raise. level: caution | info.
+    """
+    notes = []
+
+    def add(level, text):
+        notes.append({"level": level, "text": text})
+
+    m = MATERIALS_BY_ID.get(material_id)
+    if not m:
+        return notes
+    if region_type not in m["applies_to"]:
+        add("caution", f"{m['name']} is not usually applied to {REGION_TYPES.get(region_type, {}).get('label', region_type).lower()} surfaces.")
+    upper = region_type in UPPER_LEVEL
+    if material_id == "stone_cladding" and upper:
+        add("caution", "Natural stone is heavy (25-40 kg/m2). On a parapet, balcony or slab projection, confirm the "
+                       "structure can carry it and fix it with mechanical anchors, not adhesive alone.")
+    if material_id == "brick_cladding" and upper:
+        add("info", "Seal brick tiles on exposed parapets and balconies so they don't absorb rain and grow moss.")
+    if material_id == "elevation_tile" and (upper or region_type in ("wall", "pillar")):
+        add("info", "Tiles fixed above about 10 ft need stainless dry-cladding clips as well as adhesive - ask the "
+                    "contractor to include them (adds roughly 10-15% to tiling labour).")
+    if material_id == "glass_railing":
+        add("info", "Use toughened + laminated glass above the ground floor so a broken panel stays in place.")
+    if material_id == "acp_panel":
+        add("info", "Specify a fire-retardant (FR) core; plain polyethylene-core ACP is not recommended on homes.")
+    if material_id == "hpl_wood" and region_type in ("parapet", "roof_edge"):
+        add("caution", "Top edges take direct rain: add a metal capping or drip edge to protect the panels.")
+    # 0.35 on the sRGB-weighted scale: catches charcoal / slate / near-black,
+    # not mid browns or greys (~0.42+).
+    if material_id in ("paint_emulsion", "texture_finish") and region_type == "wall" and _luminance(color) < 0.35:
+        add("info", "Dark colours on large walls absorb more heat and fade faster in strong sun; lighter shades "
+                    "keep the house cooler.")
+    if material_id in ("ms_railing", "enamel_metal") and region_type in ("railing", "gate"):
+        add("info", "Ask for a zinc or red-oxide primer under the paint to delay rust; repaint every 2-3 years.")
+    if material_id == "paint_emulsion" and region_type in ("pillar", "parapet") :
+        add("info", "Parapet tops and pillar bases get the most water and splashback; a waterproof coating "
+                    "under the paint lasts longer.")
+    return notes
+
 
 def merged_rates(overrides: dict | None) -> dict:
     """Default rates with project-specific values applied on top."""
@@ -200,4 +322,6 @@ def catalog() -> dict:
         "region_types": REGION_TYPES,
         "materials": MATERIALS,
         "rates": DEFAULT_RATES,
+        "presets": [{**p, "assign": {k: {"material_id": m, "color": c} for k, (m, c) in p["assign"].items()}}
+                    for p in PRESETS],
     }

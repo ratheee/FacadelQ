@@ -3,15 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Facade - Exterior Renovation Planner</title>
-  <link rel="stylesheet" href="styles.css">
+  <title>FacadeIQ - Exterior Renovation Planner</title>
+  <link rel="stylesheet" href="styles.css?v=1.3">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M4 15 16 5l12 10v13H4z' fill='%231f5f8b'/%3E%3Crect x='13' y='19' width='6' height='9' fill='%23fff'/%3E%3C/svg%3E">
 </head>
 <body>
   <header class="topbar">
     <a class="brand" href="#" id="homeLink">
       <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 15 16 5l12 10v13H4z"/><rect x="13" y="19" width="6" height="9" class="door"/></svg>
-      <span>Facade</span>
+      <span>Facade<b class="iq">IQ</b></span>
     </a>
     <div class="project-title" id="projectTitle" hidden>
       <input id="projectName" aria-label="Project name" maxlength="80">
@@ -73,9 +73,11 @@
           <select id="structView" aria-label="Photo"></select>
           <div class="toolgroup" role="toolbar" aria-label="Editing tools">
             <button data-tool="select" class="on" title="Select, move and reshape (V)">Select</button>
+            <button data-tool="smart" id="smartTool" hidden title="AI: click a surface to outline it (A)">✦ Smart select</button>
             <button data-tool="polygon" title="Draw a polygon: click points, double-click to finish (P)">Polygon</button>
             <button data-tool="rect" title="Draw a rectangle by dragging (R)">Rectangle</button>
             <button data-tool="calibrate" title="Draw a line over something of known length (C)">Set scale</button>
+            <button data-tool="plane" title="Correct perspective: click 4 corners of a rectangle on the wall (S)">Straighten</button>
           </div>
           <label class="inline">New region
             <select id="newType"></select>
@@ -89,6 +91,7 @@
         </div>
       </div>
       <aside class="panel">
+        <div class="card smart" id="smartCard" hidden></div>
         <div class="card" id="scaleCard"></div>
         <div class="card" id="regionProps" hidden></div>
         <div class="card grow">
@@ -110,6 +113,9 @@
           <select id="designView" aria-label="Photo"></select>
           <div class="design-tabs" id="designTabs"></div>
           <div class="spacer"></div>
+          <label class="inline" id="sceneToggleWrap" hidden title="Leave plants, furniture, people, sky and ground in front of the house as photographed">
+            <input type="checkbox" id="sceneToggle" checked> Keep plants &amp; furniture unpainted</label>
+          <button class="btn small" id="guideBtn" title="Compare every material: installed cost, durability, maintenance">Material guide</button>
           <button class="btn small" id="compareAllBtn">Compare designs</button>
         </div>
         <div class="compare" id="compare">
@@ -120,6 +126,7 @@
           <div class="loading" id="renderLoading" hidden>Rendering&hellip;</div>
         </div>
         <div class="gallery" id="gallery" hidden></div>
+        <div class="guide card" id="guide" hidden></div>
       </div>
       <aside class="panel">
         <div class="card grow">
@@ -127,8 +134,12 @@
             <h3>Materials</h3>
             <span class="muted small" id="designTotal"></span>
           </div>
+          <label class="inline small" id="syncWrap" hidden style="margin:2px 0 6px"
+            title="When you pick a finish, apply it to the matching surface (same type and name) in every photo">
+            <input type="checkbox" id="syncViews" checked> Same finish in all photos</label>
           <div id="assignList"></div>
         </div>
+        <div class="card" id="presetInfo" hidden></div>
         <div class="card" id="materialInfo" hidden></div>
         <button class="btn primary block" data-goto="estimate">Next: see estimate &rarr;</button>
       </aside>
@@ -148,6 +159,7 @@
       </div>
       <div class="kpis" id="kpis"></div>
       <div class="warnings" id="warnings"></div>
+      <div class="card" id="adviceCard" hidden></div>
       <div class="est-grid">
         <div>
           <div class="card"><h3>Cost by category</h3><div id="catTable"></div></div>
@@ -160,6 +172,8 @@
             <div class="settings-row">
               <label>Contingency % <input type="number" id="contPct" min="0" max="50" step="0.5"></label>
               <label>GST / tax % <input type="number" id="taxPct" min="0" max="40" step="0.5"></label>
+              <label>Show areas in
+                <select id="unitSel"><option value="ft">sq ft / ft</option><option value="m">m² / m</option></select></label>
             </div>
             <div id="rateTable"></div>
             <button class="btn small" id="resetRates">Reset to default rates</button>
@@ -170,6 +184,7 @@
   </main>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script type="module" src="js/app.js"></script>
+  <!-- ?v= forces browsers holding an older copy to fetch the current files -->
+  <script type="module" src="js/app.js?v=1.3"></script>
 </body>
 </html>

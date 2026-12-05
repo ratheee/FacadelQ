@@ -95,7 +95,8 @@ def _swatch(hex_color):
     return t
 
 
-def build_report(project: dict, est: dict, view_images: list[tuple[str, str, str]]) -> bytes:
+def build_report(project: dict, est: dict, view_images: list[tuple[str, str, str]],
+                 designs: list[dict] | None = None) -> bytes:
     st = _styles()
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=16 * mm, rightMargin=16 * mm, topMargin=16 * mm,
@@ -108,7 +109,8 @@ def build_report(project: dict, est: dict, view_images: list[tuple[str, str, str
         canvas.saveState()
         canvas.setFont("Helvetica", 7)
         canvas.setFillColor(MUTED)
-        canvas.drawString(16 * mm, 9 * mm, f"{project.get('name')} - {est.get('design_name')}  |  Advisory estimate, not a quotation")
+        canvas.drawString(16 * mm, 9 * mm, f"FacadeIQ  |  {project.get('name')} - {est.get('design_name')}  |  "
+                                           "Advisory estimate, not a quotation")
         canvas.drawRightString(A4[0] - 16 * mm, 9 * mm, f"Page {d.page}")
         canvas.restoreState()
 
@@ -157,15 +159,16 @@ def build_report(project: dict, est: dict, view_images: list[tuple[str, str, str
 
     # Surfaces
     story.append(Paragraph("Surface measurements", st["h2"]))
-    rows = [["View", "Surface", "Type", "Area (sq ft)", "Run (ft)", "Sides", "Finish"]]
+    rows = [["View", "Surface", "Type", "Area (sq ft)", "Area (m²)", "Run (ft)", "Sides", "Finish"]]
     for r in est["regions"]:
         if r["type"] in ("window", "door") and not r["material_id"]:
             continue
         area = f"{r['area_sqft']:,.1f}" + (" *" if r["overridden"] else "")
         rows.append([Paragraph(r["view_name"] or "", st["cell"]), Paragraph(r["label"], st["cell"]), r["type"], area,
-                     f"{r['length_ft']:,.1f}", f"{r['sides']:g}",
+                     f"{r['area_sqft'] * 0.092903:,.1f}", f"{r['length_ft']:,.1f}", f"{r['sides']:g}",
                      Paragraph(r["material_name"] + ("" if r["include"] else " (excluded)"), st["cell"])])
-    story.append(_table(rows, [W * 0.13, W * 0.2, W * 0.1, W * 0.12, W * 0.1, W * 0.07, W * 0.28], align_right_from=3))
+    story.append(_table(rows, [W * 0.13, W * 0.18, W * 0.09, W * 0.11, W * 0.1, W * 0.09, W * 0.06, W * 0.24],
+                        align_right_from=3))
     story.append(Paragraph("Areas are net of windows, doors and railings in front of them. * = area entered manually. "
                            "Sides = number of faces finished (e.g. 3 for a pillar attached to a wall).", st["small"]))
 
@@ -195,6 +198,32 @@ def build_report(project: dict, est: dict, view_images: list[tuple[str, str, str
     story.append(KeepTogether([Paragraph("Cost summary", st["h2"]),
                                _table(rows, [W * 0.4, W * 0.2, W * 0.2, W * 0.2], align_right_from=1, bold_last=True)]))
 
+    # Other designs the homeowner considered - useful when discussing options
+    if designs and len(designs) > 1:
+        rows = [["Design", "Materials", "Labour", "Grand total", "Likely range"]]
+        for dsg in designs:
+            name = dsg["name"] + ("  (this report)" if dsg.get("selected") else "")
+            rows.append([Paragraph(f"<b>{name}</b>" if dsg.get("selected") else name, st["cell"]),
+                         money(dsg["material_total"]), money(dsg["labour_total"]), money(dsg["grand_total"]),
+                         f"{money(dsg['range_low'])} - {money(dsg['range_high'])}"])
+        story.append(KeepTogether([
+            Paragraph("Designs considered", st["h2"]),
+            _table(rows, [W * 0.28, W * 0.15, W * 0.15, W * 0.16, W * 0.26], align_right_from=1),
+        ]))
+
+    # Suitability advice: does each material suit where it is used?
+    if est.get("advice"):
+        rows = [["", "Material", "Where", "Advice"]]
+        for a in est["advice"]:
+            rows.append([Paragraph("<b>!</b>" if a["level"] == "caution" else "i", st["cell"]),
+                         Paragraph(a["material_name"], st["cell"]),
+                         Paragraph(", ".join(a["regions"]), st["cell"]), Paragraph(a["text"], st["cell"])])
+        story.append(KeepTogether([
+            Paragraph("Suitability advice", st["h2"]),
+            _table(rows, [W * 0.04, W * 0.22, W * 0.22, W * 0.52]),
+            Paragraph("! = check before you build, i = good practice to discuss with your contractor.", st["small"]),
+        ]))
+
     # Rates used
     used = sorted({l["rate_key"] for it in est["items"] for l in it["lines"]})
     if used:
@@ -210,7 +239,10 @@ def build_report(project: dict, est: dict, view_images: list[tuple[str, str, str
     notes = [
         "This is an advisory pre-construction estimate generated from photographs. It is not a quotation and not legally binding.",
         "Areas are measured from the photo using a reference length; surfaces not visible in any photo are not included.",
-        "Photos taken at an angle make far surfaces look smaller; the estimate assumes roughly front-facing views.",
+        ("Perspective was corrected using the marked wall corners, so surfaces are measured as if seen straight-on."
+         if all(v.get("plane") for v in project.get("views", [])) else
+         "Photos without marked wall corners are measured as if taken straight-on; for angled photos, far "
+         "surfaces are under-measured and near ones over-measured."),
         "Wastage, coverage and labour norms are typical values; site conditions (plaster repair, scaffolding height, access) can change cost.",
         "Scaffolding, debris removal, surface repair and structural work are excluded unless added as separate items.",
     ] + est.get("warnings", [])

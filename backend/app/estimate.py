@@ -20,7 +20,7 @@ import math
 from collections import OrderedDict
 
 from .geometry import measure_view
-from .materials import CURRENCY, MATERIALS_BY_ID, REGION_TYPES, merged_rates
+from .materials import CURRENCY, MATERIALS, MATERIALS_BY_ID, REGION_TYPES, merged_rates, suitability_notes
 
 # How much to trust each scale source (+/- fraction on areas).
 SCALE_UNCERTAINTY = {"user": 0.10, "auto-door": 0.20, "auto-window": 0.25, "default": 0.50}
@@ -123,7 +123,10 @@ def quantities(material: dict, area: float, length: float, height: float, runs: 
     return lines
 
 
-def estimate(project: dict, design_id: str | None = None) -> dict:
+def estimate(project: dict, design_id: str | None = None, scene_loader=None) -> dict:
+    """``scene_loader(view) -> map or None`` supplies each photo's AI scene map
+    (see geometry.measure_view). Photos with ``include: false`` (e.g. extra
+    frames of the same video) are shown but not counted."""
     designs = project.get("designs") or []
     design = next((d for d in designs if d["id"] == design_id), designs[0] if designs else None)
     rates = merged_rates(project.get("rates"))
@@ -131,11 +134,13 @@ def estimate(project: dict, design_id: str | None = None) -> dict:
     assignments = (design or {}).get("assignments", {})
 
     regions_out, warnings = [], []
+    advice: "OrderedDict[tuple, dict]" = OrderedDict()
     groups: "OrderedDict[tuple, dict]" = OrderedDict()
     worst_uncertainty = 0.0
     for view in project.get("views") or []:
-        meas = measure_view(view)
+        meas = measure_view(view, scene_loader(view) if scene_loader else None)
         scale = meas["scale"]
+        view_counted = view.get("include", True) is not False
         view_has_costed = False
         for region in view.get("regions") or []:
             m = meas["regions"][region["id"]]
@@ -147,16 +152,20 @@ def estimate(project: dict, design_id: str | None = None) -> dict:
                 "label": region.get("label") or rinfo["label"], "type": region.get("type"),
                 "area_sqft": m["area_sqft"], "measured_area_sqft": m["measured_area_sqft"], "sides": m["sides"],
                 "length_ft": m["length_ft"], "height_ft": m["height_ft"], "overridden": m["overridden"],
-                "include": m["include"], "material_id": material["id"] if material else None,
+                "include": m["include"] and view_counted, "view_counted": view_counted,
+                "material_id": material["id"] if material else None,
                 "material_name": material["name"] if material else "Keep original",
                 "color": a.get("color") or (material["default_color"] if material else None),
             }
+            row["advice"] = suitability_notes(material["id"], region.get("type"), row["color"]) if material else []
             regions_out.append(row)
-            if not material or not m["include"]:
+            if not material or not row["include"]:
                 continue
-            if region.get("type") not in material["applies_to"]:
-                warnings.append(f"{row['label']}: {material['name']} is not usually applied to "
-                                f"{rinfo['label'].lower()} surfaces - check with your contractor.")
+            for note in row["advice"]:
+                k = (material["id"], note["text"])
+                entry = advice.setdefault(k, {"level": note["level"], "text": note["text"],
+                                              "material_name": material["name"], "regions": []})
+                entry["regions"].append(row["label"])
             key = (material["id"], row["color"])
             g = groups.setdefault(key, {"material": material, "color": row["color"], "area": 0.0,
                                         "length": 0.0, "heights": [], "runs": 0, "regions": []})
@@ -217,4 +226,35 @@ def estimate(project: dict, design_id: str | None = None) -> dict:
         },
         "rates": rates,
         "warnings": warnings,
+        "advice": sorted(advice.values(), key=lambda a: a["level"] != "caution"),
     }
+
+
+def material_guide(rate_overrides: dict | None = None) -> list[dict]:
+    """Side-by-side comparison of every material: installed cost per unit
+    (material + labour, incl. wastage, from the same quantity models and the
+    project's rates), durability, maintenance and where it suits.
+
+    Area materials are priced on 1,000 sq ft and railings on 100 running ft
+    (3.5 ft high), so purchasable-unit rounding doesn't distort the unit cost.
+    """
+    rates = merged_rates(rate_overrides)
+    out = []
+    for m in MATERIALS:
+        linear = m["calc"].startswith("railing")
+        if linear:
+            lines = quantities(m, 0, 100, 3.5, 1, rates)
+            per, unit = 100, "running ft"
+        else:
+            lines = quantities(m, 1000, 0, 0, 1, rates)
+            per, unit = 1000, "sq ft"
+        mat = sum(l["amount"] for l in lines if l["kind"] == "material") / per
+        lab = sum(l["amount"] for l in lines if l["kind"] == "labour") / per
+        out.append({
+            "material_id": m["id"], "name": m["name"], "category": m["category"], "unit": unit,
+            "material_per_unit": round(mat, 1), "labour_per_unit": round(lab, 1),
+            "installed_per_unit": round(mat + lab, 1),
+            "durability": m["durability"], "maintenance": m["maintenance"], "notes": m["notes"],
+            "applies_to": m["applies_to"],
+        })
+    return out
